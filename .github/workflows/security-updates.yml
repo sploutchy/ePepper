@@ -1,0 +1,58 @@
+name: Security updates
+
+# Merge and deploy Dependabot PRs that fix a high or critical alert in the
+# server's Python packages, and raise a reminder issue when such an alert
+# stays open. The rules live in .github/scripts/security_updates.py.
+# Everything else Dependabot opens still waits for a person, including
+# GitHub Actions bumps: those can touch firmware.yml, and that publishes
+# firmware to the device.
+
+on:
+  schedule:
+    - cron: '41 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only print what would happen
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - '.github/scripts/**'
+      - '.github/workflows/security-updates.yml'
+
+permissions: {}
+
+jobs:
+  check-script:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - run: pipx run pytest .github/scripts -q
+
+  update:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: security-updates
+    permissions:
+      contents: write              # merge
+      pull-requests: write         # merge
+      actions: write               # dispatch deploy.yml
+      checks: read                 # test results
+      issues: write                # reminder issue
+      vulnerability-alerts: read   # Dependabot alerts
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Merge serious fixes, remind about stuck ones
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
+        run: python3 .github/scripts/security_updates.py $DRY_RUN
