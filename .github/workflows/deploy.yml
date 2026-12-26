@@ -1,7 +1,8 @@
 name: Deploy
 
 # Test, then (on main pushes) SSH to the VPS, pull, rebuild + restart,
-# healthcheck. The pytest job gates the deploy — a red test suite never
+# healthcheck, and put the previous image back if that fails. A weekly run
+# rebuilds from scratch to pick up base-image patches. The pytest job gates the deploy — a red test suite never
 # reaches the host — and also runs standalone on PRs that touch the
 # server, so faulty code is caught before merge.
 # Path filter keeps doc-only / firmware-only commits from triggering a rebuild.
@@ -19,7 +20,13 @@ on:
       - 'server/**'
       - 'docker-compose.yml'
       - '.github/workflows/deploy.yml'
+  schedule:
+    - cron: '23 2 * * 1'
+  # Also dispatched by security-updates.yml after it merges a fix.
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -56,7 +63,7 @@ jobs:
     if: github.event_name != 'pull_request'
     needs: test
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     # Never let two deploys overlap on the same host. Job-level (not
     # workflow-level) so PR test runs don't serialize behind a deploy.
     concurrency:
@@ -75,14 +82,26 @@ jobs:
           echo "SERVER_HOST=$host" >> "$GITHUB_ENV"
 
       - name: SSH to VPS and rebuild container
+        id: rebuild
         uses: appleboy/ssh-action@v1.2.5
         with:
           host: ${{ env.SERVER_HOST }}
           username: debian
           key: ${{ secrets.VPS_SSH_KEY }}
+          command_timeout: 20m
           script: |
             set -euo pipefail
             cd /home/debian/epepper
+
+            # Keep the running image for the rollback step below. Tagged
+            # before anything can fail, so `previous` is never older than
+            # what is live when this deploy starts.
+            RUNNING=$(sudo docker inspect -f '{{.Image}}' epepper 2>/dev/null || true)
+            OLDER=$(sudo docker image inspect -f '{{.Id}}' epepper:previous 2>/dev/null || true)
+            if [ -n "$RUNNING" ]; then
+                sudo docker tag "$RUNNING" epepper:previous
+            fi
+
             git fetch origin main
             git checkout main
             git pull --ff-only origin main
@@ -99,7 +118,11 @@ jobs:
             sudo mkdir -p "$SMOKE_DB"
             sudo cp /home/debian/epepper/data/recipes.db "$SMOKE_DB/recipes.db"
 
-            sudo docker build -q -t "$SMOKE_TAG" ./server >/dev/null
+            # --pull refreshes the base image. The weekly run also skips the
+            # layer cache, which would otherwise keep old apt and unpinned
+            # transitive pip packages.
+            NO_CACHE="${{ github.event_name == 'schedule' && '--no-cache' || '' }}"
+            sudo docker build -q --pull $NO_CACHE -t "$SMOKE_TAG" ./server >/dev/null
             sudo docker run --rm \
                 --env-file /home/debian/epepper/server/.env \
                 -e TELEGRAM_BOT_TOKEN=stub-smoke \
@@ -107,9 +130,16 @@ jobs:
                 "$SMOKE_TAG" \
                 python3 -c "import main; import library; library.init_db(); print('smoke ok')"
 
-            # Smoke passed — go live. Trap still cleans up the smoke DB
-            # + image after the swap completes (or fails).
-            sudo docker compose up -d --build
+            # Smoke passed — go live with that exact image. Trap still
+            # cleans up the smoke DB + tag after the swap completes (or fails).
+            sudo docker tag "$SMOKE_TAG" "$(sudo docker compose config --images)"
+            sudo docker compose up -d --no-build
+
+            # Drop the image from two deploys ago so rebuilds don't fill the
+            # disk. rmi refuses if anything still uses it.
+            if [ -n "$OLDER" ] && [ "$OLDER" != "$RUNNING" ]; then
+                sudo docker rmi "$OLDER" >/dev/null 2>&1 || true
+            fi
 
       - name: Healthcheck
         env:
@@ -130,3 +160,59 @@ jobs:
           done
           echo "Healthcheck failed after 12 attempts (~60s)"
           exit 1
+
+      # Restores the image only. Database migrations are forward-only, so a
+      # deploy that ran one may still need a person.
+      - name: Roll back to the previous image
+        if: ${{ !success() && steps.rebuild.outcome != 'skipped' }}
+        uses: appleboy/ssh-action@v1.2.5
+        with:
+          host: ${{ env.SERVER_HOST }}
+          username: debian
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            set -euo pipefail
+            cd /home/debian/epepper
+            PREVIOUS=$(sudo docker image inspect -f '{{.Id}}' epepper:previous)
+            RUNNING=$(sudo docker inspect -f '{{.Image}}' epepper 2>/dev/null || true)
+            if [ "$RUNNING" = "$PREVIOUS" ]; then
+                echo "The previous version is still live, nothing to roll back"
+                exit 0
+            fi
+            sudo docker tag epepper:previous "$(sudo docker compose config --images)"
+            sudo docker compose up -d --no-build --force-recreate
+            for i in $(seq 1 12); do
+                if sudo docker exec epepper python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/', timeout=5)" 2>/dev/null; then
+                    echo "Rolled back, the previous version is healthy"
+                    exit 0
+                fi
+                sleep 5
+            done
+            echo "Rolled back, but the previous version isn't answering either"
+            exit 1
+
+  # Scheduled and bot-dispatched runs email nobody when they fail.
+  report-failure:
+    needs: [test, deploy]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && contains(needs.*.result, 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update an issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Server deploy failed"
+          body="[This run]($RUN_URL) failed. Its deploy job shows whether the previous version was restored."
+          number=$(gh issue list --state open --author 'github-actions[bot]' --json number,title \
+            --jq "map(select(.title == \"$title\"))[0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body" --assignee "$OWNER"
+          fi

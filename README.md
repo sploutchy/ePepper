@@ -481,6 +481,24 @@ If the server refuses to start and you suspect an env-var problem,
 (secrets masked) and exits without contacting Telegram, so you can
 sanity-check what the container actually sees.
 
+### Automatic updates
+
+- **Security fixes** — every six hours,
+  `.github/workflows/security-updates.yml` looks for a Dependabot PR that
+  fixes a high or critical alert, only raises pins in
+  `server/requirements*.txt`, and has green tests. It merges one such PR
+  per run and deploys it. All other dependency PRs wait for a person.
+- **Base image** — `deploy.yml` rebuilds the image from scratch every
+  Monday, which picks up Debian, Python and transitive package patches.
+- **Rollback** — if a deploy fails its healthcheck, the previous image is
+  started again. Database migrations are not undone.
+- **Notifications** — a failed deploy opens a GitHub issue, and so does a
+  high or critical alert that stays open for more than three days.
+
+GitHub disables scheduled workflows in a public repository after 60 days
+without activity; re-enable them from the Actions tab.
+`server/web/static/htmx.min.js` is bundled by hand and not covered.
+
 ### API endpoints
 
 All endpoints require one of:
