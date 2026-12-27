@@ -430,7 +430,11 @@ def render_recipe(
     # Meta line — always reserved on page 1 (holds vertical rhythm even
     # when empty; the hung folio sits to the right of the title).
     header_full_h += _font_size(font_meta) + 6
-    header_full_h += 4 + 10  # space + divider line + space
+    # Space + divider line + space. The last 11 (not 10) keeps the section
+    # labels off panel row 82, which doesn't draw properly on our panel: under
+    # a one-line title that row then falls just above the capitals, in the gap
+    # below an accent ("PRÉPARATION").
+    header_full_h += 4 + 11
     # Compact: one title line, then straight to the rule.
     header_compact_h = MARGIN_TOP + title_line_h + 4 + 10
 
