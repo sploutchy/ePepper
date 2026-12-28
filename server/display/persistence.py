@@ -1,11 +1,11 @@
 """Persist and restore the e-ink panel state across container restarts.
 
 Sits ABOVE `library` and `display_state` in the import layering: the
-library layer owns the SQLite row (`display_panel`), `display_state`
+library layer owns the SQLite row (`display_panel`), this module owns
+the unsaved recipe's JSON file (`panel_unsaved.json`), `display_state`
 owns the in-memory pages and emits lightweight change notifications,
 and this module bridges the two by translating those notifications
-into library writes and rebuilding `display_state` from the persisted
-row at boot.
+into writes and rebuilding `display_state` from them at boot.
 
 Splitting persistence out of `display_state` is what lets
 `display_state` stay a pure in-memory module — no `import library`
@@ -15,26 +15,39 @@ Persistence policy (BUG-5 invariant — DO NOT change without a paired
 test):
 
   - SAVED recipe active (`_state.type == "recipe"` AND `recipe_id is
-    not None`)  → mirror (recipe_id, page, servings, multiplier) onto the singleton row.
-  - Explicitly idle (`_state.type == "idle"`)            → delete the row.
+    not None`)  → mirror (recipe_id, page, servings, multiplier) onto the
+    singleton row, forget any unsaved recipe.
+  - Explicitly idle (`_state.type == "idle"`)            → delete both.
   - Unsaved push (`_state.type == "recipe"` AND `recipe_id is None`)
-                                                          → LEAVE the
-    row alone, so a restart can still restore the previously saved
-    recipe. The in-memory unsaved parse can't be recovered without
-    re-running the URL/OCR pipeline (including an LLM round-trip), and
-    the user hasn't asked us to keep it.
+                                                          → store the
+    parsed recipe itself in the JSON file, so a restart needs no refetch
+    or LLM call. The row stays as it is: restore falls back to it if the
+    unsaved recipe can't be rendered.
+
+The unsaved recipe lives outside the database on purpose. The daily Fooby
+pick is one, and the backup's dirty check goes by the DB file's mtime, so
+a DB write here would upload an unchanged library every single day.
 """
 
 import logging
 
+from cache.disk import DiskCache
 from display import state as display_state
 import library
 
 log = logging.getLogger(__name__)
 
+_UNSAVED_KEY = "recipe"
+_unsaved = DiskCache("panel_unsaved.json")
+
+
+def _forget_unsaved() -> None:
+    if _unsaved.get(_UNSAVED_KEY) is not None:
+        _unsaved.set(_UNSAVED_KEY, None)
+
 
 def persist_current() -> None:
-    """Mirror the current in-memory display state to the SQLite singleton row.
+    """Mirror the current in-memory display state to disk.
 
     Called from display_state after every state mutation
     (set_recipe / clear). Wrapped in a try/except so a DB
@@ -54,18 +67,44 @@ def persist_current() -> None:
                 recipe_id, 1,
                 servings=state.get("servings"), multiplier=state.get("multiplier"),
             )
+            _forget_unsaved()
         elif state.get("type") == "idle":
             library.clear_panel_state()
-        # else: unsaved recipe push — leave the previously persisted
-        # saved-recipe row alone so restart can restore it.
+            _forget_unsaved()
+        elif state.get("type") == "recipe":
+            _unsaved.set(_UNSAVED_KEY, display_state.get_recipe_inputs())
     except Exception:
         log.exception("Failed to persist panel state")
+
+
+def _restore_unsaved() -> bool:
+    """Re-render the unsaved recipe that was on the panel, if any. Returns
+    False when there is none or it can't be rendered, in which case it is
+    forgotten so it doesn't fail again on every restart."""
+    inputs = _unsaved.get(_UNSAVED_KEY)
+    if inputs is None:
+        return False
+    try:
+        display_state.set_recipe(
+            inputs["recipe"],
+            url=inputs.get("url"),
+            servings=inputs.get("servings"),
+            multiplier=inputs.get("multiplier"),
+            count_display=False,
+        )
+    except Exception:
+        log.exception("Failed to restore the unsaved panel recipe")
+        _forget_unsaved()
+        return False
+    log.info("Restored panel: unsaved recipe title=%r", display_state.get()["title"])
+    return True
 
 
 def restore_on_startup() -> None:
     """At server boot, re-render whatever was last on the panel.
 
-    Reads the `display_panel` singleton row, looks up the recipe, and
+    An unsaved recipe wins, since it is only stored while it is the active
+    one. Otherwise reads the `display_panel` singleton row, looks up the recipe, and
     calls `display_state.set_recipe` to rebuild the in-memory pages.
     The rebuild is silent (count_display=False) so it doesn't look like
     a fresh cook (BUG-2), and it always lands on page 1 since the device
@@ -77,6 +116,8 @@ def restore_on_startup() -> None:
     every container restart.
     """
     try:
+        if _restore_unsaved():
+            return
         persisted = library.get_panel_state()
         if not persisted:
             return

@@ -829,8 +829,8 @@ def get_panel_state() -> dict | None:
 
     Returns `{"recipe_id", "page", "servings", "multiplier"}` when a saved
     recipe is flagged as the active panel content, else None (panel is
-    meant to be idle, or only an unsaved push was active and didn't get
-    persisted). `servings` / `multiplier` are the scale the recipe was
+    meant to be idle, or only an unsaved push was active, which
+    display/persistence.py stores outside the DB). `servings` / `multiplier` are the scale the recipe was
     pushed at (at most one set; both None when shown as written). The
     caller (display_persistence.restore_on_startup) re-derives the rest
     from `recipe_id` via get_recipe.

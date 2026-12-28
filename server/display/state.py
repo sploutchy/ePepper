@@ -193,6 +193,12 @@ def get() -> dict:
     return dict(_state)
 
 
+def get_recipe_inputs() -> dict[str, Any]:
+    """The active recipe as pushed (`recipe`, `url`, `servings`,
+    `multiplier`) — what `set_recipe` needs to render it again."""
+    return dict(_recipe_inputs)
+
+
 def consume_pending_displayed_bump() -> int | None:
     """Return the pending recipe id (if any) and clear it. Single-shot —
     subsequent calls return None until the next set_recipe arms a new

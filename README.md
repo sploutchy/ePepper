@@ -352,7 +352,9 @@ dependency) **only when you explicitly save them**. The bot's URL paste
 confirms, then pushes the recipe to the panel and stashes it in memory;
 tapping 💾 Save commits it to the repertoire. The web Add flow saves the recipe
 to the repertoire immediately and leaves the panel alone (click *Display*
-to push). An image push is never persisted.
+to push). An unsaved recipe never enters the database, but while it is on
+the panel a copy sits in `data/panel_unsaved.json`, so a container restart
+re-renders it.
 
 Schema:
 
