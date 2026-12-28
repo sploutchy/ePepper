@@ -207,11 +207,10 @@ async def main() -> None:
     # Wire cross-layer dependencies that the lower layers can't import
     # without creating cycles:
     #   - display_state notifies display_persistence after every mutation
-    #     so saved-recipe state survives a container restart.
+    #     so the panel survives a container restart.
     display_state.register_change_listener(display_persistence.persist_current)
 
-    # Re-render whatever recipe was on the panel before the restart —
-    # only kicks in for saved recipes (see display_persistence docstring).
+    # Re-render whatever recipe was on the panel before the restart.
     display_persistence.restore_on_startup()
 
     # Surface lockdown / alert-destination / timezone problems before the
